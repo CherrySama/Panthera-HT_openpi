@@ -102,6 +102,8 @@ class Writer:
             robot_type=spec["robot_type"],
             features=features,
             use_videos=False,
+            image_writer_processes=8,
+            image_writer_threads=4,
         )
 
     def add_episode(self, path: Path, instruction: str):

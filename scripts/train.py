@@ -240,6 +240,7 @@ def main(config: _config.TrainConfig):
 
     if resuming:
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+        train_state = jax.tree.map(lambda x, s: jax.device_put(x, s), train_state, train_state_sharding)
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
