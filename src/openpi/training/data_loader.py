@@ -11,6 +11,8 @@ try:
     import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 except ModuleNotFoundError:
     import lerobot.datasets.lerobot_dataset as lerobot_dataset
+import datasets.features.features as _hf_features
+_hf_features._FEATURE_TYPES.setdefault("List", _hf_features.Sequence)
 import numpy as np
 import torch
 
@@ -130,6 +132,73 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+class WeightedMixtureDataset(Dataset):
+    """Deterministic epoch-balanced mixture of primary and secondary datasets."""
+
+    def __init__(self, primary: Dataset, secondary: Dataset, secondary_weight: float):
+        if not (0.0 < secondary_weight < 1.0):
+            raise ValueError(f"secondary_weight must be in (0, 1), got {secondary_weight}")
+        self._primary = primary
+        self._secondary = secondary
+        self._n_primary = len(primary)
+        self._n_secondary = len(secondary)
+        self._n_secondary_virtual = max(1, round(self._n_primary * secondary_weight / (1.0 - secondary_weight)))
+        # Evenly spread secondary indices across all real frames for uniform coverage
+        rng = np.random.default_rng(42)
+        full_reps = self._n_secondary_virtual // self._n_secondary
+        rem = self._n_secondary_virtual % self._n_secondary
+        sec_indices = np.concatenate(
+            [np.arange(self._n_secondary, dtype=np.int64) for _ in range(full_reps)]
+            + ([rng.choice(self._n_secondary, size=rem, replace=False)] if rem > 0 else [])
+        )
+        self._sec_indices = sec_indices
+        self._total_len = self._n_primary + self._n_secondary_virtual
+        logging.info(
+            f"WeightedMixtureDataset: primary={self._n_primary} ({self._n_primary/self._total_len:.1%}), "
+            f"secondary_raw={self._n_secondary} -> virtual={self._n_secondary_virtual} "
+            f"({self._n_secondary_virtual/self._total_len:.1%}), total={self._total_len}"
+        )
+
+    def __len__(self) -> int:
+        return self._total_len
+
+    def __getitem__(self, index: SupportsIndex):
+        idx = index.__index__()
+        if idx < 0:
+            idx += self._total_len
+        if idx < self._n_primary:
+            return self._primary[idx]
+        sec_idx = int(self._sec_indices[idx - self._n_primary])
+        return self._secondary[sec_idx]
+
+
+def _build_single_lerobot_dataset(
+    repo_id: str,
+    action_sequence_keys: Sequence[str],
+    action_horizon: int,
+    prompt_from_task: bool,
+    extra_transforms: Sequence[_transforms.DataTransformFn] = (),
+) -> Dataset:
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    dataset: Dataset = lerobot_dataset.LeRobotDataset(
+        repo_id,
+        delta_timestamps={
+            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in action_sequence_keys
+        },
+    )
+    if hasattr(dataset, "hf_dataset") and "is_valid_anchor" in dataset.hf_dataset.column_names:
+        valid_indices = [i for i, flag in enumerate(dataset.hf_dataset["is_valid_anchor"]) if flag]
+        logging.info(f"Filtering {repo_id} by is_valid_anchor: {len(valid_indices)}/{len(dataset)} valid anchors")
+        dataset = torch.utils.data.Subset(dataset, valid_indices)
+    tfs = []
+    if prompt_from_task:
+        tfs.append(_transforms.PromptFromLeRobotTask(dataset_meta.tasks))
+    tfs.extend(extra_transforms)
+    if tfs:
+        dataset = TransformedDataset(dataset, tfs)
+    return dataset
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -140,18 +209,29 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
-        data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
+    if data_config.secondary_repo_id is not None and data_config.secondary_weight > 0.0:
+        primary = _build_single_lerobot_dataset(
+            repo_id,
+            data_config.action_sequence_keys,
+            action_horizon,
+            data_config.prompt_from_task,
+            data_config.repack_transforms.inputs,
+        )
+        secondary = _build_single_lerobot_dataset(
+            data_config.secondary_repo_id,
+            data_config.secondary_action_sequence_keys,
+            action_horizon,
+            data_config.prompt_from_task,
+            data_config.secondary_repack_transforms.inputs,
+        )
+        return WeightedMixtureDataset(primary, secondary, data_config.secondary_weight)
+
+    return _build_single_lerobot_dataset(
+        repo_id,
+        data_config.action_sequence_keys,
+        action_horizon,
+        data_config.prompt_from_task,
     )
-
-    if data_config.prompt_from_task:
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
-
-    return dataset
 
 
 def create_rlds_dataset(

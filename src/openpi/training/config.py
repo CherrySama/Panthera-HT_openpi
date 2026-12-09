@@ -24,6 +24,7 @@ import openpi.policies.libero_policy as libero_policy
 import openpi.policies.panthera_policy as panthera_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -91,6 +92,12 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Optional secondary LeRobot dataset for weighted co-training (e.g. Sim + Real DAgger).
+    secondary_repo_id: str | None = None
+    secondary_weight: float = 0.0
+    secondary_action_sequence_keys: Sequence[str] = ("action",)
+    secondary_repack_transforms: _transforms.Group = dataclasses.field(default_factory=_transforms.Group)
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -401,6 +408,71 @@ class LeRobotPantheraDataConfig(DataConfigFactory):
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotPantheraMixtureDataConfig(DataConfigFactory):
+    """Weighted Sim + Real DAgger mixture config for single-arm Panthera."""
+
+    repo_id: str = "move_pillbottle_pad_panthera_lerobot"
+    real_repo_id: str = "panthera_real_dagger_v2"
+    real_weight: float = 0.30
+    mixture_asset_id: str = "pi05_panthera_sim_real_dagger"
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        sim_repack = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "image": "image",
+                        "wrist_image": "wrist_image",
+                        "state": "state",
+                        "actions": "actions",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        real_repack = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "image": "observation.images.cam_high",
+                        "wrist_image": "observation.images.cam_left_wrist",
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        delta_mask = _transforms.make_bool_mask(6, -1)
+        data_transforms = _transforms.Group(
+            inputs=[
+                panthera_policy.PantheraInputs(model_config.model_type, bimanual=False),
+                _transforms.DeltaActions(delta_mask),
+            ],
+            outputs=[
+                _transforms.AbsoluteActions(delta_mask),
+                panthera_policy.PantheraOutputs(action_dim=7),
+            ],
+        )
+        base = dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            asset_id=self.mixture_asset_id,
+            norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), self.mixture_asset_id),
+        )
+        return dataclasses.replace(
+            base,
+            repack_transforms=sim_repack,
+            secondary_repo_id=self.real_repo_id,
+            secondary_weight=self.real_weight,
+            secondary_action_sequence_keys=("action",),
+            secondary_repack_transforms=real_repack,
             data_transforms=data_transforms,
             model_transforms=ModelTransformFactory()(model_config),
         )
@@ -793,6 +865,45 @@ _CONFIGS = [
     ),
     # Panthera configs read OPENPI_DATASET_REPO so new datasets work without editing config.py.
     TrainConfig(
+        name="pi05_panthera_sim_real_dagger_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=50,
+            max_token_len=64,
+            image_keys=("base_0_rgb", "left_wrist_0_rgb"),
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotPantheraMixtureDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "move_pillbottle_pad_panthera_lerobot"),
+            real_repo_id=os.environ.get("OPENPI_REAL_DATASET_REPO", "panthera_real_dagger_v2"),
+            real_weight=0.30,
+            mixture_asset_id=os.environ.get("OPENPI_MIXTURE_ASSET_ID", "pi05_panthera_sim_real_dagger"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500, peak_lr=5e-5, decay_steps=15_000, decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        batch_size=24,
+        num_workers=12,
+        num_train_steps=15_000,
+        log_interval=100,
+        save_interval=2500,
+        keep_period=2500,
+        ema_decay=None,
+        fsdp_devices=1,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
         name="pi05_panthera_single_lora",
         model=pi0_config.Pi0Config(
             pi05=True, action_dim=32, action_horizon=50, discrete_state_input=True,
@@ -871,6 +982,34 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "gs://openpi-assets/checkpoints/pi05_base/params"
         ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_fruit_v2_ae_full_freeze_siglip",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=32, action_horizon=50, discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m",
+        ),
+        data=LeRobotPantheraDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_fruit_v2_panthera"),
+            bimanual=False,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=nnx.Any(
+            pi0_config.Pi0Config(
+                pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m",
+            ).get_freeze_filter(),
+            nnx_utils.PathRegex(".*img.*"),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500, peak_lr=3e-5, decay_steps=25_000, decay_lr=3e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        batch_size=24, num_workers=8, num_train_steps=30_000,
+        log_interval=100, save_interval=5000, keep_period=5000,
+        ema_decay=None, fsdp_devices=1, wandb_enabled=False,
     ),
     TrainConfig(
         name="pi05_robotwin_fruit_lora",
