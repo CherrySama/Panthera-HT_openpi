@@ -1290,6 +1290,48 @@ _CONFIGS.append(
     )
 )
 
+_CONFIGS.append(
+    dataclasses.replace(
+        _panthera_lora,
+        name="pi05_panthera_dagger_lora",
+        model=dataclasses.replace(
+            _panthera_lora.model,
+            pytorch_compile_mode=None,
+            pytorch_lora_rank=16,
+            pytorch_lora_alpha=32.0,
+            pytorch_rtc_config=None,
+            pytorch_image_augmentation=True,
+        ),
+        data=PantheraMixedDataConfig(
+            mixture=PantheraMixtureConfig(
+                sim_repo_id="local/panthera_pillbottle",
+                real_root="/data3/panghaoyun/datasets/move_pillbottle_pad_dagger_clean_v1",
+                mapping_path="/data3/panghaoyun/project/openpi/assets/panthera_real_mapping.json",
+                real_fraction=0.2,
+                split="train",
+                split_seed=42,
+                validation_fraction=0.2,
+                epoch_samples=8192,
+                sim_pad_tail=True,
+                real_selection_path="/data3/panghaoyun/datasets/move_pillbottle_pad_dagger_clean_v1/selection_strict_human_50.json",
+            ),
+        ),
+        pytorch_weight_path="/data3/panghaoyun/ckpts/pi05/pillbottle_lora_6gpu_bs24_20261028_210555/15000",
+        batch_size=32,
+        num_workers=4,
+        num_train_steps=2000,
+        save_interval=500,
+        log_interval=50,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1e-5,
+            decay_steps=2000,
+            decay_lr=1e-6,
+        ),
+        wandb_enabled=False,
+    )
+)
+
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
