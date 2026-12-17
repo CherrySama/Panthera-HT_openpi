@@ -1,5 +1,7 @@
+import dataclasses
 import logging
 import math
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -11,6 +13,23 @@ from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.lora as _lora
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 import openpi.models_pytorch.rtc as _rtc
+
+
+@dataclasses.dataclass(frozen=True)
+class PrefixInferenceCachePytorch:
+    state: Tensor
+    prefix_pad_masks: Tensor
+    image_prefix_out: Tensor
+    image_prefix_mask: Tensor
+    past_key_values: Any
+    # Available for checkpoints trained with language tokens too.
+    prefix_out: Tensor
+
+
+def infer_image_prefix_seq_len(model_config) -> int:
+    """All supported PI0 variants use a 14-pixel SigLIP patch grid."""
+    height, width = _preprocessing.IMAGE_RESOLUTION
+    return len(_preprocessing.IMAGE_KEYS) * (height // 14) * (width // 14)
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -121,7 +140,7 @@ class PI0Pytorch(nn.Module):
 
         msg = "transformers_replace is not installed correctly. Please install it with `uv pip install transformers==4.53.2` and `cp -r ./src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/`."
         try:
-            from transformers.models.siglip import check
+            from transformers.models.siglip import check  # noqa: PLC0415
 
             if not check.check_whether_transformers_replace_is_installed_correctly():
                 raise ValueError(msg)
@@ -333,6 +352,12 @@ class PI0Pytorch(nn.Module):
 
         rtc_delays optionally fixes delays for reproducible evaluation; normal training samples them.
         """
+        return self.forward_with_prefix(observation, actions, noise, time, rtc_delays=rtc_delays)[0]
+
+    def forward_with_prefix(
+        self, observation, actions, noise=None, time=None, *, rtc_delays=None, image_only: bool = True
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Compute flow loss and contextual prefix features in one joint pass."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
 
         if noise is None:
@@ -383,7 +408,7 @@ class PI0Pytorch(nn.Module):
 
         # Apply gradient checkpointing if enabled
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (_, suffix_out), _ = self.paligemma_with_expert.forward(
+            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
@@ -391,9 +416,9 @@ class PI0Pytorch(nn.Module):
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
-            return suffix_out
+            return prefix_out, suffix_out
 
-        suffix_out = self._apply_checkpoint(
+        prefix_out, suffix_out = self._apply_checkpoint(
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
 
@@ -407,14 +432,57 @@ class PI0Pytorch(nn.Module):
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
         losses = F.mse_loss(u_t, v_t, reduction="none")
-        return losses if predict_mask is None else _rtc.mask_loss(losses, predict_mask)
+        if predict_mask is not None:
+            losses = _rtc.mask_loss(losses, predict_mask)
+        end = prefix_embs.shape[1] - lang_tokens.shape[1] if image_only else None
+        return losses, prefix_out[:, :end], prefix_pad_masks[:, :end]
+
+    def _run_prefix(self, observation, *, train: bool, use_cache: bool) -> PrefixInferenceCachePytorch:
+        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=train)
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        if self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16:
+            prefix_embs = prefix_embs.bfloat16()
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        # Compute image and language key value cache
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+
+        (prefix_out, _), past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=use_cache,
+        )
+
+        end = prefix_embs.shape[1] - lang_tokens.shape[1]
+        return PrefixInferenceCachePytorch(
+            state, prefix_pad_masks, prefix_out[:, :end], prefix_pad_masks[:, :end], past_key_values, prefix_out
+        )
+
+    def extract_prefix_embeddings(self, observation, *, train=False, image_only=True) -> tuple[Tensor, Tensor]:
+        prefix = self._run_prefix(observation, train=train, use_cache=False)
+        if image_only:
+            return prefix.image_prefix_out, prefix.image_prefix_mask
+        return prefix.prefix_out, prefix.prefix_pad_masks
+
+    @torch.no_grad()
+    def prepare_prefix_for_inference(self, observation) -> PrefixInferenceCachePytorch:
+        return self._run_prefix(observation, train=False, use_cache=True)
 
     @torch.no_grad()
     def sample_actions(
         self, device, observation, noise=None, num_steps=10, *, prev_actions=None, prefix_len=0
     ) -> Tensor:
         """Sample [B, H, A] actions, optionally locking an aligned, normalized model-space prefix."""
-        bsize = observation.state.shape[0]
+        noise, prev_actions = self._prepare_sampling(observation.state.shape[0], device, noise, prev_actions, prefix_len)
+        cache = self.prepare_prefix_for_inference(observation)
+        return self._sample_cached(cache, noise, num_steps, prev_actions, prefix_len)
+
+    def _prepare_sampling(self, bsize, device, noise, prev_actions, prefix_len):
         if not isinstance(prefix_len, int) or not 0 <= prefix_len <= self.config.action_horizon:
             raise ValueError("prefix_len must be an integer between zero and action_horizon")
         if prefix_len:
@@ -429,24 +497,20 @@ class PI0Pytorch(nn.Module):
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
+        return noise, prev_actions
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-
-        # Compute image and language key value cache
-        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
-
-        _, past_key_values = self.paligemma_with_expert.forward(
-            attention_mask=prefix_att_2d_masks_4d,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=True,
+    @torch.no_grad()
+    def sample_actions_from_prefix_cache(
+        self, cache: PrefixInferenceCachePytorch, noise=None, num_steps: int = 10, *, prev_actions=None, prefix_len: int = 0
+    ) -> Tensor:
+        noise, prev_actions = self._prepare_sampling(
+            cache.state.shape[0], cache.state.device, noise, prev_actions, prefix_len
         )
+        return self._sample_cached(cache, noise, num_steps, prev_actions, prefix_len)
 
+    def _sample_cached(self, cache, noise, num_steps, prev_actions, prefix_len):
+        device = noise.device
+        bsize = noise.shape[0]
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
@@ -459,9 +523,9 @@ class PI0Pytorch(nn.Module):
                 expanded_time = expanded_time[:, None].expand(-1, self.config.action_horizon).clone()
                 expanded_time[:, :prefix_len] = 0.0
             v_t = self.denoise_step(
-                state,
-                prefix_pad_masks,
-                past_key_values,
+                cache.state,
+                cache.prefix_pad_masks,
+                cache.past_key_values,
                 x_t,
                 expanded_time,
             )
