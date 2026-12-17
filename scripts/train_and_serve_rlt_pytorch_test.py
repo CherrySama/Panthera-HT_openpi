@@ -8,6 +8,7 @@ import torch
 from openpi.training.config import get_config
 from openpi.training.rlt_pytorch import load_rlt_pytorch_model
 from scripts import eval_rlt_pytorch as evaluation
+from scripts import merge_lora_checkpoint
 from scripts import serve_rlt_policy as serving
 from scripts import train_rlt_pytorch as trainer
 
@@ -63,3 +64,29 @@ def test_metrics_exclude_invalid_rows():
     target = torch.tensor([[1.0, 2.0], [float("nan"), 0.0]])
     actual = evaluation.reconstruction_metrics(target, target * 2, torch.tensor([True, False]))
     torch.testing.assert_close(actual, torch.tensor([2.5, 1.5, 1.0, -9.0]))
+
+
+def test_merged_lora_override_and_full_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    debug = get_config("debug_rlt_pytorch_joint")
+    config = dataclasses.replace(
+        debug,
+        model=dataclasses.replace(debug.model, pytorch_lora_rank=4),
+        rlt_image_only=False,
+        rlt_vla_lr_scale=0.2,
+        checkpoint_base_dir=str(tmp_path),
+        exp_name="lora",
+        num_train_steps=1,
+        gradient_accumulation_steps=2,
+    )
+    trainer.train_loop(config)
+    checkpoint = config.checkpoint_dir / "1"
+    merged = tmp_path / "merged"
+    merge_lora_checkpoint.export_checkpoint(checkpoint, merged, alpha=config.model.pytorch_lora_alpha)
+    vla, tokens, image_only = load_rlt_pytorch_model(config, checkpoint, "cpu", merged / "model.safetensors")
+    assert not image_only
+    assert vla.config.pytorch_lora_rank == 0
+    assert tokens.prefix_seq_len == 768 + config.model.max_token_len
+    model = serving.RLTInferenceModelPytorch(vla, tokens, image_only=image_only, num_steps=1)
+    policy = serving.RLTPolicyPytorch(model, config, checkpoint)
+    policy.warmup()

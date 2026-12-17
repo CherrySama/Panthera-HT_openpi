@@ -92,7 +92,9 @@ class PaliGemmaWithExpertModel(nn.Module):
         return self.paligemma.model.get_image_features(image)
 
     def embed_language_tokens(self, tokens: torch.Tensor):
-        return self.paligemma.language_model.embed_tokens(tokens)
+        embedding = self.paligemma.language_model.embed_tokens
+        # Frozen prefix extraction may keep the large tied vocabulary on the host.
+        return embedding(tokens.to(embedding.weight.device)).to(tokens.device)
 
     def forward(
         self,
@@ -222,7 +224,9 @@ class PaliGemmaWithExpertModel(nn.Module):
                 )
                 # Get head_dim from the current layer, not from the model
                 head_dim = self.paligemma.language_model.layers[layer_idx].self_attn.head_dim
-                num_heads = getattr(self.paligemma.language_model.config, "num_attention_heads", query_states.shape[1])
+                num_heads = getattr(
+                    self.paligemma.language_model.config, "num_attention_heads", query_states.shape[1]
+                )
                 att_output = att_output.reshape(batch_size, -1, num_heads * head_dim)
 
                 # Process layer outputs

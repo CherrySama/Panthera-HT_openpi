@@ -105,6 +105,14 @@ def _train(config, *, distributed, local_rank, device):
         base.init_wandb(config, resuming=config.resume)
     loader, data_config = base.build_datasets(config)
     vla = rlt.load_vla(config, source, device, training=True)
+    if not alpha:
+        vla.requires_grad_(requires_grad=False).eval()
+        # Frozen training never executes the action expert. Leave that memory for the FP32 optimizer.
+        vla.paligemma_with_expert.gemma_expert.cpu()
+        if device.type == "cuda":
+            # Only a few prompt rows are needed from the 1 GB tied embedding table.
+            vla.paligemma_with_expert.paligemma.language_model.embed_tokens.cpu()
+            torch.cuda.empty_cache()
     tokens = RLTokenModelPytorch(token_cfg, rlt.prefix_length(config)).to(device)
     if source is not None:
         token_file = source.parent / "rlt_model.safetensors"
@@ -120,9 +128,6 @@ def _train(config, *, distributed, local_rank, device):
         model = RLTJointModule(vla, tokens, alpha=alpha, image_only=config.rlt_image_only)
         groups.append({"params": [p for p in vla.parameters() if p.requires_grad], "lr_scale": config.rlt_vla_lr_scale})
     else:
-        vla.requires_grad_(requires_grad=False).eval()
-        # Frozen training never executes the action expert. Leave that memory for the FP32 optimizer.
-        vla.paligemma_with_expert.gemma_expert.cpu()
         model = tokens
     if distributed:
         model = DistributedDataParallel(
@@ -174,6 +179,9 @@ def _train(config, *, distributed, local_rank, device):
         norm = nn.utils.clip_grad_norm_(
             model.parameters(), config.optimizer.clip_gradient_norm, error_if_nonfinite=True
         )
+        if step == 0 and device.type == "cuda":
+            # Release temporary activation blocks before allocating persistent Adam moments.
+            torch.cuda.empty_cache()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         step += 1
