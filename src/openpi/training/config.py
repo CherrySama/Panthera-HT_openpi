@@ -566,6 +566,15 @@ class TrainConfig:
     # pin_memory, non_blocking H2D, fused AdamW). Default False preserves all existing configs.
     pytorch_fast_ddp: bool = False
 
+    # Stage 1 RL token reconstruction. Positive alpha also trains the flow policy.
+    rlt_num_tokens: int | None = None
+    rlt_num_layers: int | None = None
+    rlt_embed_dim: int | None = None
+    rlt_input_dim: int | None = None
+    rlt_alpha: float | None = None
+    rlt_image_only: bool = True
+    rlt_vla_lr_scale: float = 1.0
+
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
     ema_decay: float | None = 0.99
@@ -1331,6 +1340,69 @@ _CONFIGS.append(
         wandb_enabled=False,
     )
 )
+
+_debug_rlt = TrainConfig(
+    name="debug_rlt_pytorch",
+    model=pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        pytorch_compile_mode=None,
+        pytorch_image_augmentation=False,
+        dtype="float32",
+    ),
+    data=FakeDataConfig(),
+    pytorch_training_precision="float32",
+    batch_size=2,
+    num_workers=0,
+    num_train_steps=4,
+    save_interval=2,
+    log_interval=1,
+    wandb_enabled=False,
+    rlt_num_tokens=1,
+    rlt_num_layers=2,
+    rlt_embed_dim=64,
+    rlt_input_dim=64,
+    rlt_alpha=0.0,
+)
+_dagger = next(c for c in _CONFIGS if c.name == "pi05_panthera_dagger_lora")
+_dagger_root = "/data3/panghaoyun/ckpts/pi05/pillbottle_dagger_r1_80sim20hum_bs32_lr1e5_20261208"
+_panthera_rlt = dataclasses.replace(
+    _panthera_lora,
+    name="rlt_pi05_panthera_lora_frozen",
+    data=dataclasses.replace(_panthera_lora.data, assets=AssetsConfig(assets_dir="./assets/pi05_panthera_lora")),
+    pytorch_weight_path=_dagger.pytorch_weight_path,
+    batch_size=32,
+    num_train_steps=5000,
+    save_interval=1000,
+    lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=200, peak_lr=1e-4, decay_steps=5000, decay_lr=1e-5),
+    rlt_num_tokens=1,
+    rlt_num_layers=2,
+    rlt_embed_dim=2048,
+    rlt_input_dim=2048,
+    rlt_alpha=0.0,
+)
+_CONFIGS.extend([
+    _debug_rlt,
+    dataclasses.replace(_debug_rlt, name="debug_rlt_pytorch_joint", rlt_alpha=1.0),
+    _panthera_rlt,
+    dataclasses.replace(
+        _panthera_rlt,
+        name="rlt_pi05_panthera_base_frozen",
+        model=dataclasses.replace(_panthera_rlt.model, pytorch_lora_rank=0),
+        pytorch_weight_path="/data3/panghaoyun/ckpts/pi05/base/pi05_base_pytorch",
+    ),
+    dataclasses.replace(_panthera_rlt, name="rlt_pi05_panthera_lora_joint", rlt_alpha=1.0, rlt_vla_lr_scale=0.2),
+    dataclasses.replace(
+        _panthera_rlt,
+        name="rlt_pi05_panthera_dagger_lora_frozen",
+        data=dataclasses.replace(
+            _dagger.data, assets=AssetsConfig(assets_dir=f"{_dagger_root}/assets/{_dagger.name}")
+        ),
+        pytorch_weight_path=f"{_dagger_root}/checkpoints/{_dagger.name}/pillbottle_dagger_r1_80sim20hum_bs32_lr1e5/2000",
+        wandb_enabled=False,
+    ),
+])
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
