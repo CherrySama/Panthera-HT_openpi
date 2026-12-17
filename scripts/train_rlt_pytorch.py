@@ -72,7 +72,10 @@ def save_checkpoint(config, step, data_config, vla, tokens, optimizer, source):
         {"global_step": step, "config": dataclasses.asdict(config), "timestamp": time.time()}, tmp / "metadata.pt"
     )
     base.save_checkpoint_assets(tmp, config, data_config)
-    tmp.rename(directory / str(step))
+    final = directory / str(step)
+    if final.exists():
+        shutil.rmtree(final)
+    tmp.rename(final)
     logging.info("Saved step %d to %s", step, directory)
 
 
@@ -81,6 +84,8 @@ def _train(config, *, distributed, local_rank, device):
     alpha = float(config.rlt_alpha or 0.0)
     if not math.isfinite(alpha) or alpha < 0:
         raise ValueError("rlt_alpha must be finite and nonnegative")
+    if not math.isfinite(config.rlt_vla_lr_scale) or config.rlt_vla_lr_scale < 0:
+        raise ValueError("rlt_vla_lr_scale must be finite and nonnegative")
     world = dist.get_world_size() if distributed else 1
     main = not distributed or dist.get_rank() == 0
     if config.batch_size < world or config.batch_size % world:
@@ -88,6 +93,13 @@ def _train(config, *, distributed, local_rank, device):
     # Identical initialization matters for a frozen, randomly initialized debug VLA outside DDP.
     base.set_seed(config.seed, 0)
     directory = config.checkpoint_dir
+    if (
+        not config.resume
+        and not config.overwrite
+        and directory.exists()
+        and base.get_latest_checkpoint_step(directory) is not None
+    ):
+        raise FileExistsError(f"Checkpoint directory {directory} already exists; pass --overwrite or --resume")
     if main and not config.resume:
         if config.overwrite and directory.exists():
             shutil.rmtree(directory)
@@ -109,8 +121,9 @@ def _train(config, *, distributed, local_rank, device):
         vla.requires_grad_(requires_grad=False).eval()
         # Frozen training never executes the action expert. Leave that memory for the FP32 optimizer.
         vla.paligemma_with_expert.gemma_expert.cpu()
-        if device.type == "cuda":
+        if device.type == "cuda" and source is not None:
             # Only a few prompt rows are needed from the 1 GB tied embedding table.
+            # Keep tied weights on one device when source is None and save_model(vla) runs.
             vla.paligemma_with_expert.paligemma.language_model.embed_tokens.cpu()
             torch.cuda.empty_cache()
     tokens = RLTokenModelPytorch(token_cfg, rlt.prefix_length(config)).to(device)
@@ -137,7 +150,7 @@ def _train(config, *, distributed, local_rank, device):
             gradient_as_bucket_view=True,
             static_graph=base.should_use_static_graph(world, fast, config.gradient_accumulation_steps),
         )
-    base.set_seed(config.seed, local_rank)
+    base.set_seed(config.seed + step, local_rank)
     optimizer = torch.optim.AdamW(
         groups,
         lr=config.lr_schedule.peak_lr,
@@ -168,6 +181,8 @@ def _train(config, *, distributed, local_rank, device):
             metrics[key] = metrics.get(key, 0) + value / accumulation
         return loss
 
+    window_metrics: dict[str, torch.Tensor] = {}
+    window_steps = 0
     last_save = time.monotonic()
     while step < config.num_train_steps:
         metrics.clear()
@@ -185,19 +200,24 @@ def _train(config, *, distributed, local_rank, device):
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         step += 1
+        step_metrics = {**metrics, "loss": loss.detach().float(), "grad_norm": norm.detach().float()}
+        for key, value in step_metrics.items():
+            window_metrics[key] = window_metrics.get(key, 0) + value.float()
+        window_steps += 1
         if step == 1 or step % config.log_interval == 0 or step == config.num_train_steps:
-            metrics.update(loss=loss, grad_norm=norm)
-            values = torch.stack(list(metrics.values()))
+            values = torch.stack(list(window_metrics.values())) / window_steps
             if distributed:
                 dist.all_reduce(values)
             if main:
-                stats = dict(zip(metrics, (values / world).tolist(), strict=True))
+                stats = dict(zip(window_metrics, (values / world).tolist(), strict=True))
                 stats.update(rlt_loss=stats["mse"], lr_rlt=optimizer.param_groups[0]["lr"])
                 if alpha:
                     stats["lr_vla"] = optimizer.param_groups[1]["lr"]
                 logging.info("step=%d %s", step, json.dumps(stats, allow_nan=False))
                 if config.wandb_enabled:
                     wandb.log(stats, step=step)
+            window_metrics.clear()
+            window_steps = 0
         due = base.checkpoint_due(step, config, time.monotonic() - last_save)
         if distributed and config.save_interval_seconds:
             flag = torch.tensor(int(due), device=device)

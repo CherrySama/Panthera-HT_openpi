@@ -47,3 +47,6 @@ def test_overfit():
         loss.backward()
         optimizer.step()
     assert model(target, mask)[0].item() < initial * 0.1
+    unmasked_loss, unmasked_info = model(target)
+    torch.testing.assert_close(unmasked_loss, model(target, mask)[0], atol=1e-6, rtol=0)
+    assert torch.isfinite(unmasked_info["cosine_sim"])

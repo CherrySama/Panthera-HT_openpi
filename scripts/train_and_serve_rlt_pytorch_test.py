@@ -1,5 +1,6 @@
 import dataclasses
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -90,3 +91,76 @@ def test_merged_lora_override_and_full_prefix(tmp_path, monkeypatch):
     model = serving.RLTInferenceModelPytorch(vla, tokens, image_only=image_only, num_steps=1)
     policy = serving.RLTPolicyPytorch(model, config, checkpoint)
     policy.warmup()
+
+
+def test_overwrite_guard_and_lr_scale_validation(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    base_cfg = dataclasses.replace(
+        get_config("debug_rlt_pytorch"),
+        checkpoint_base_dir=str(tmp_path),
+        exp_name="guard",
+        num_train_steps=2,
+        save_interval=2,
+        log_interval=2,
+    )
+    trainer.train_loop(base_cfg)
+    with pytest.raises(FileExistsError, match="already exists"):
+        trainer.train_loop(base_cfg)
+    trainer.train_loop(dataclasses.replace(base_cfg, overwrite=True))
+    assert (base_cfg.checkpoint_dir / "2/rlt_model.safetensors").is_file()
+    for bad_scale in (-0.1, float("nan")):
+        with pytest.raises(ValueError, match="rlt_vla_lr_scale"):
+            trainer.train_loop(dataclasses.replace(base_cfg, overwrite=True, rlt_vla_lr_scale=bad_scale))
+
+
+def test_serve_rejects_missing_or_nonfinite_state_and_handles_repack_and_mixed_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    cfg = dataclasses.replace(
+        get_config("debug_rlt_pytorch"), checkpoint_base_dir=str(tmp_path), exp_name="serve_guard", num_train_steps=1
+    )
+    trainer.train_loop(cfg)
+    ckpt = cfg.checkpoint_dir / "1"
+    vla, tokens, img_only = load_rlt_pytorch_model(cfg, ckpt, "cpu")
+    model = serving.RLTInferenceModelPytorch(vla, tokens, image_only=img_only, num_steps=1)
+    policy = serving.RLTPolicyPytorch(model, cfg, ckpt)
+    img = np.zeros((224, 224, 3), dtype=np.uint8)
+    with pytest.raises(KeyError, match="state"):
+        policy.infer({"image": img, "wrist_image": img, "prompt": "hi"})
+    with pytest.raises(ValueError, match="finite"):
+        policy.infer({"image": img, "wrist_image": img, "state": np.array([np.nan, 0.0], dtype=np.float32), "prompt": "hi"})
+
+    # Verify LiberoInputs per-key mapping with mixed keys and --apply-repack + default_prompt
+    panthera_cfg = get_config("rlt_pi05_panthera_lora_frozen")
+    # Reuse dummy vla/tokens with panthera data transforms + checkpoint norm_stats
+    stats_dir = ckpt / "assets" / "local/panthera_pillbottle"
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    src_stats = Path("assets/pi05_panthera_lora/local/panthera_pillbottle/norm_stats.json")
+    if src_stats.is_file():
+        (stats_dir / "norm_stats.json").write_bytes(src_stats.read_bytes())
+        repack_policy = serving.RLTPolicyPytorch(
+            model, panthera_cfg, ckpt, default_prompt="pick bottle", apply_repack=True
+        )
+        repack_policy.warmup()
+        direct_policy = serving.RLTPolicyPytorch(
+            model, panthera_cfg, ckpt, default_prompt="pick bottle", apply_repack=False
+        )
+        mixed_obs = {
+            "images": {"base_0_rgb": img, "left_wrist_0_rgb": img},
+            "observation/state": np.zeros(7, dtype=np.float32),
+        }
+        out = direct_policy.infer(mixed_obs)
+        assert out["z_rl"].shape == (64,)
+        assert out["proprio"].shape == (7,)
+        assert out["ref_chunk"].shape == (50, 7)
+
+
+def test_eval_resolve_prefers_checkpoint_assets_and_supports_split(tmp_path):
+    cfg = get_config("rlt_pi05_panthera_dagger_lora_frozen")
+    ckpt = tmp_path / "2000"
+    asset_file = ckpt / "assets" / "local/panthera_sim_real" / "norm_stats.json"
+    asset_file.parent.mkdir(parents=True)
+    asset_file.write_text("{}")
+    resolved = evaluation._resolve_eval_config(cfg, ckpt, num_samples=16, split="validation")  # noqa: SLF001
+    assert resolved.data.assets.assets_dir == str(ckpt / "assets")
+    assert resolved.data.mixture.split == "validation"
+    assert resolved.num_workers <= 2

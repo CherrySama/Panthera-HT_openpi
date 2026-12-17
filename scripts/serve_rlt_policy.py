@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import logging
 from pathlib import Path
+import threading
 import time
 
 import jax
@@ -32,21 +33,25 @@ class RLTInferenceModelPytorch:
         self.image_only = image_only
         self.shared_prefix_inference = shared_prefix_inference
         self.num_steps = num_steps
+        self._lock = threading.Lock()
 
     @torch.no_grad()
     def infer(self, observation):
-        if self.shared_prefix_inference:
-            cache = self.vla.prepare_prefix_for_inference(observation)
-            if self.image_only:
-                tokens = self.rlt_module.encode(cache.image_prefix_out.float(), cache.image_prefix_mask)
+        with self._lock:
+            if self.shared_prefix_inference:
+                cache = self.vla.prepare_prefix_for_inference(observation)
+                if self.image_only:
+                    tokens = self.rlt_module.encode(cache.image_prefix_out.float(), cache.image_prefix_mask)
+                else:
+                    tokens = self.rlt_module.encode(cache.prefix_out.float(), cache.prefix_pad_masks)
+                actions = self.vla.sample_actions_from_prefix_cache(cache, num_steps=self.num_steps)
             else:
-                tokens = self.rlt_module.encode(cache.prefix_out.float(), cache.prefix_pad_masks)
-            actions = self.vla.sample_actions_from_prefix_cache(cache, num_steps=self.num_steps)
-        else:
-            prefix, mask = self.vla.extract_prefix_embeddings(observation, train=False, image_only=self.image_only)
-            tokens = self.rlt_module.encode(prefix.float(), mask)
-            actions = self.vla.sample_actions(self.device, observation, num_steps=self.num_steps)
-        return actions.cpu().numpy(), tokens.cpu().numpy()
+                prefix, mask = self.vla.extract_prefix_embeddings(
+                    observation, train=False, image_only=self.image_only
+                )
+                tokens = self.rlt_module.encode(prefix.float(), mask)
+                actions = self.vla.sample_actions(self.device, observation, num_steps=self.num_steps)
+            return actions.cpu().numpy(), tokens.cpu().numpy()
 
 
 def _camera_views(images):
@@ -144,22 +149,38 @@ class RLTPolicyPytorch(base_policy.BasePolicy):
         }
 
     def _prepare(self, obs):
-        item = self._prompt(dict(obs))
+        item = dict(obs)
+        prompt = item.get("prompt")
+        for transform in self._repack:
+            item = transform(item)
+        if prompt is not None and "prompt" not in item:
+            item["prompt"] = prompt
+        item = self._prompt(item)
         images = item.get("images", item.get("image"))
         if isinstance(images, dict) and isinstance(
             self.adapter, (libero_policy.LiberoInputs, panthera_policy.PantheraInputs)
         ):
             base, left, right = _camera_views(images)
-            item.update(image=base, wrist_image=left, left_wrist_image=left, right_wrist_image=right)
-        for transform in self._repack:
-            item = transform(item)
-        if isinstance(self.adapter, libero_policy.LiberoInputs) and "observation/state" not in item:
+            if base is not None:
+                item["image"] = base
+            if left is not None:
+                item["wrist_image"] = left
+                item["left_wrist_image"] = left
+            if right is not None:
+                item["right_wrist_image"] = right
+        if isinstance(self.adapter, libero_policy.LiberoInputs):
             for key in ("image", "wrist_image", "state"):
-                item[f"observation/{key}"] = item[key]
+                target_key = f"observation/{key}"
+                if target_key not in item and key in item:
+                    item[target_key] = item[key]
         state = item.get("state", item.get("observation/state"))
         if state is None and isinstance(self.adapter, droid_policy.DroidInputs):
             state = np.r_[item["observation/joint_position"], item["observation/gripper_position"]]
+        if state is None:
+            raise KeyError("Observation is missing required 'state' or 'observation/state'")
         raw = np.asarray(state, dtype=np.float32).reshape(-1).copy()
+        if raw.size == 0 or not np.isfinite(raw).all():
+            raise ValueError("Observation state must be non-empty and finite")
         if self.fake:
             views = _camera_views(images) if isinstance(images, dict) else [images, item.get("wrist_image"), None]
             cfg = self.config.model
@@ -195,11 +216,15 @@ class RLTPolicyPytorch(base_policy.BasePolicy):
             output = self._output_transform({"state": inputs[i]["state"], "actions": actions[i]})
             physical = np.asarray(output["actions"], dtype=np.float32)
             proprio = transforms.pad_to_dim(raw[i][: self.proprio_dim], self.proprio_dim)
+            z_rl = tokens[i].reshape(-1).astype(np.float32)
+            ref_chunk = physical[: self.chunk_len, : self.action_dim].copy()
+            if not (np.isfinite(z_rl).all() and np.isfinite(proprio).all() and np.isfinite(ref_chunk).all()):
+                raise FloatingPointError("RLT inference produced nonfinite outputs")
             results.append(
                 {
-                    "z_rl": tokens[i].reshape(-1).astype(np.float32),
+                    "z_rl": z_rl,
                     "proprio": proprio,
-                    "ref_chunk": physical[: self.chunk_len, : self.action_dim].copy(),
+                    "ref_chunk": ref_chunk,
                     "policy_timing": {"infer_ms": elapsed / n},
                     "_raw_actions": physical,
                     "_raw_rl_token": tokens[i].astype(np.float32),
@@ -238,9 +263,16 @@ class RLTPolicyPytorch(base_policy.BasePolicy):
         for transform in reversed(self._repack):
             if isinstance(transform, transforms.RepackTransform):
                 flat = transforms.flatten_dict(item)
-                item = {
-                    src: flat[key] for key, src in transforms.flatten_dict(transform.structure).items() if key in flat
-                }
+                repacked = transforms.unflatten_dict(
+                    {
+                        src: flat[key]
+                        for key, src in transforms.flatten_dict(transform.structure).items()
+                        if key in flat
+                    }
+                )
+                if "prompt" in item and "prompt" not in repacked:
+                    repacked["prompt"] = item["prompt"]
+                item = repacked
         self.infer(item)
         self.infer({"batch": [item, item]})
 

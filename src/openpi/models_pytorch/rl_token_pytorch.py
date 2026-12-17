@@ -158,5 +158,5 @@ class RLTokenModelPytorch(nn.Module):
             cosine = F.cosine_similarity(recon, target, dim=-1).mean()
         return mse, {"mse": mse.detach(), "cosine_sim": cosine}
 
-    def forward(self, prefix_embs: Tensor, mask: Tensor):
+    def forward(self, prefix_embs: Tensor, mask: Tensor | None = None):
         return self.loss(prefix_embs, mask)

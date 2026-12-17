@@ -38,7 +38,7 @@ def weight_file(path):
 
 
 def load_vla(config, weights, device, *, training=False):
-    precision = config.pytorch_training_precision if training else "bfloat16"
+    precision = config.pytorch_training_precision if training else config.model.dtype
     model_cfg = dataclasses.replace(config.model, dtype=precision if device.type == "cuda" else "float32")
     if weights is not None:
         manifest = weights.parent / "export_manifest.json"

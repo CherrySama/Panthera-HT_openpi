@@ -7,6 +7,8 @@ from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
+import openpi.models.gemma as _gemma
+
 
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
@@ -36,7 +38,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         vlm_config_hf.text_config.adarms_cond_dim = vlm_config.width if use_adarms[0] else None
         vlm_config_hf.vision_config.intermediate_size = 4304
         vlm_config_hf.vision_config.projection_dim = vlm_config.width
-        if vlm_config.width == 64:
+        if vlm_config == _gemma.get_config("dummy"):
             # Keep the dummy model small on CPU while preserving the real patch grid.
             vision = vlm_config_hf.vision_config
             vision.hidden_size = vlm_config.width
