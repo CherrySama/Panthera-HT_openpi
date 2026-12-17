@@ -7,6 +7,8 @@ from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
+import openpi.models.gemma as _gemma
+
 
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
@@ -35,7 +37,14 @@ class PaliGemmaWithExpertModel(nn.Module):
         vlm_config_hf.text_config.use_adarms = use_adarms[0]
         vlm_config_hf.text_config.adarms_cond_dim = vlm_config.width if use_adarms[0] else None
         vlm_config_hf.vision_config.intermediate_size = 4304
-        vlm_config_hf.vision_config.projection_dim = 2048
+        vlm_config_hf.vision_config.projection_dim = vlm_config.width
+        if vlm_config == _gemma.get_config("dummy"):
+            # Keep the dummy model small on CPU while preserving the real patch grid.
+            vision = vlm_config_hf.vision_config
+            vision.hidden_size = vlm_config.width
+            vision.intermediate_size = vlm_config.mlp_dim
+            vision.num_attention_heads = vlm_config.num_heads
+            vision.num_hidden_layers = 1
         vlm_config_hf.vision_config.projector_hidden_act = "gelu_fast"
         vlm_config_hf.vision_config.torch_dtype = "float32"
 
@@ -85,7 +94,9 @@ class PaliGemmaWithExpertModel(nn.Module):
         return self.paligemma.model.get_image_features(image)
 
     def embed_language_tokens(self, tokens: torch.Tensor):
-        return self.paligemma.language_model.embed_tokens(tokens)
+        embedding = self.paligemma.language_model.embed_tokens
+        # Frozen prefix extraction may keep the large tied vocabulary on the host.
+        return embedding(tokens.to(embedding.weight.device)).to(tokens.device)
 
     def forward(
         self,
@@ -93,7 +104,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         position_ids: torch.LongTensor | None = None,
         past_key_values: list[torch.FloatTensor] | None = None,
         inputs_embeds: list[torch.FloatTensor] | None = None,
-        use_cache: bool | None = None,
+        use_cache: bool | None = None,  # noqa: FBT001
         adarms_cond: list[torch.Tensor] | None = None,
     ):
         if adarms_cond is None:
@@ -215,7 +226,10 @@ class PaliGemmaWithExpertModel(nn.Module):
                 )
                 # Get head_dim from the current layer, not from the model
                 head_dim = self.paligemma.language_model.layers[layer_idx].self_attn.head_dim
-                att_output = att_output.reshape(batch_size, -1, 1 * 8 * head_dim)
+                num_heads = getattr(
+                    self.paligemma.language_model.config, "num_attention_heads", query_states.shape[1]
+                )
+                att_output = att_output.reshape(batch_size, -1, num_heads * head_dim)
 
                 # Process layer outputs
                 outputs_embeds = []

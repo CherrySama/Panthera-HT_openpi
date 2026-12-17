@@ -158,6 +158,26 @@ def checkpoint_due(global_step, config, elapsed_seconds=0.0):
     return global_step > 0 and global_step % config.save_interval == 0
 
 
+def save_checkpoint_assets(tmp_ckpt_dir, config, data_config):
+    # save norm stats
+    norm_stats = data_config.norm_stats
+    if norm_stats is not None and data_config.asset_id is not None:
+        _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
+    if data_config.training_episodes is not None:
+        source = pathlib.Path(config.assets_dirs) / data_config.asset_id / "dataset_provenance.json"
+        shutil.copy2(source, tmp_ckpt_dir / "assets" / data_config.asset_id / source.name)
+    if data_config.panthera_mixture is not None:
+        mixed_assets = tmp_ckpt_dir / "assets" / data_config.asset_id
+        for name in ("mixture_provenance.json", "generation_report.json"):
+            shutil.copy2(pathlib.Path(data_config.mixture_assets_dir) / name, mixed_assets / name)
+        export_manifest = pathlib.Path(data_config.mixture_assets_dir) / "dataset_provenance.json"
+        if export_manifest.exists():
+            shutil.copy2(export_manifest, mixed_assets / export_manifest.name)
+        shutil.copy2(data_config.panthera_mixture.mapping_path, mixed_assets / "action_mapping.json")
+        if data_config.panthera_mixture.real_selection_path is not None:
+            shutil.copy2(data_config.panthera_mixture.real_selection_path, mixed_assets / "real_selection.json")
+
+
 def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, force=False):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
@@ -189,23 +209,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
 
-        # save norm stats
-        norm_stats = data_config.norm_stats
-        if norm_stats is not None and data_config.asset_id is not None:
-            _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
-        if data_config.training_episodes is not None:
-            source = pathlib.Path(config.assets_dirs) / data_config.asset_id / "dataset_provenance.json"
-            shutil.copy2(source, tmp_ckpt_dir / "assets" / data_config.asset_id / source.name)
-        if data_config.panthera_mixture is not None:
-            mixed_assets = tmp_ckpt_dir / "assets" / data_config.asset_id
-            for name in ("mixture_provenance.json", "generation_report.json"):
-                shutil.copy2(pathlib.Path(data_config.mixture_assets_dir) / name, mixed_assets / name)
-            export_manifest = pathlib.Path(data_config.mixture_assets_dir) / "dataset_provenance.json"
-            if export_manifest.exists():
-                shutil.copy2(export_manifest, mixed_assets / export_manifest.name)
-            shutil.copy2(data_config.panthera_mixture.mapping_path, mixed_assets / "action_mapping.json")
-            if data_config.panthera_mixture.real_selection_path is not None:
-                shutil.copy2(data_config.panthera_mixture.real_selection_path, mixed_assets / "real_selection.json")
+        save_checkpoint_assets(tmp_ckpt_dir, config, data_config)
 
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
@@ -371,7 +375,7 @@ def configure_gradient_checkpointing(model, gc_mode: str) -> bool:
     return False
 
 
-def should_use_static_graph(world_size: int, fast_ddp: bool, gradient_accumulation_steps: int) -> bool:
+def should_use_static_graph(world_size: int, fast_ddp: bool, gradient_accumulation_steps: int) -> bool:  # noqa: FBT001
     """Enable DDP static_graph only when gradient accumulation does not use model.no_sync()."""
     return ((world_size >= 8) or fast_ddp) and gradient_accumulation_steps == 1
 

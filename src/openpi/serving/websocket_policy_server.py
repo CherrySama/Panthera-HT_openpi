@@ -40,6 +40,8 @@ class WebsocketPolicyServer:
             self._host,
             self._port,
             compression=None,
+            ping_interval=None,
+            ping_timeout=None,
             max_size=None,
             process_request=_health_check,
         ) as server:
