@@ -25,20 +25,21 @@ Design principles (aligned with OpenPI DROID idle filtering, HG-DAgger / Sirius,
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import io
 import json
 import math
+from pathlib import Path
 import shutil
 import time
-from collections import Counter
-from pathlib import Path
 
 import av
 import h5py
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
+from PIL import ImageDraw
 
 GRIPPER_MIN_SDK = 0.0
 GRIPPER_MAX_SDK = 1.6
@@ -326,14 +327,14 @@ def main() -> None:
             info["sub_ranges"] = [[a, b, r] for a, b, r in sub_ranges]
             ep_h_info.append(info)
             for sub_i, (a, b, reason) in enumerate(sub_ranges):
-                L = b - a + 1
-                if L < MIN_MASKED_HORIZON:
+                length = b - a + 1
+                if length < MIN_MASKED_HORIZON:
                     dropped_short_subsegs.append({
                         "original_episode": orig_idx,
                         "episode_id": ep_id,
                         "human_seg_ordinal": h_ord,
                         "raw_range": [a, b],
-                        "length": L,
+                        "length": length,
                         "reason": f"length<{MIN_MASKED_HORIZON}",
                     })
                     totals["dropped_subsegs_lt15"] += 1
@@ -356,7 +357,7 @@ def main() -> None:
         need_ch: set[int] = set()
         need_cw: set[int] = set()
         subseg_frame_maps = []
-        for (h_ord, sub_i, a, b, reason, info) in planned_subsegs:
+        for _, _, a, b, _, _ in planned_subsegs:
             step_range = list(range(a, b + 1))
             ch_idx_list, cw_idx_list, skew_list, ch_lag_list, cw_lag_list = [], [], [], [], []
             for s in step_range:
@@ -378,16 +379,16 @@ def main() -> None:
         cw_frames = decode_selected_frames(ep_dir / "cam_left_wrist/video.mp4", need_cw)
 
         exported_for_ep = 0
-        for (h_ord, sub_i, a, b, reason, info), (step_range, ch_idx_list, cw_idx_list, skew_list, ch_lag_list, cw_lag_list) in zip(
-            planned_subsegs, subseg_frame_maps
+        for (h_ord, sub_i, a, b, reason, _info), (step_range, ch_idx_list, cw_idx_list, skew_list, ch_lag_list, cw_lag_list) in zip(
+            planned_subsegs, subseg_frame_maps, strict=True
         ):
-            L = len(step_range)
+            length = len(step_range)
             step_arr = np.asarray(step_range, dtype=np.int64)
             states_sdk = clip_sdk(aps[step_arr - 1]).astype(np.float32)
             actions_sdk = clip_sdk(aps[step_arr]).astype(np.float32)
 
             # Verify exact previous-target identity inside segment
-            if L > 1:
+            if length > 1:
                 ident_err = float(np.max(np.abs(states_sdk[1:] - actions_sdk[:-1])))
                 if ident_err > 1e-6:
                     raise RuntimeError(f"{ep_id} prev-target identity broken: {ident_err}")
@@ -406,14 +407,14 @@ def main() -> None:
                 & (cw_lag_arr <= args.max_cam_lag_ms)
             )
 
-            valid_start_50 = np.zeros(L, dtype=bool)
-            valid_start_k15 = np.zeros(L, dtype=bool)
+            valid_start_50 = np.zeros(length, dtype=bool)
+            valid_start_k15 = np.zeros(length, dtype=bool)
             idle_filtered_50 = 0
             sync_filtered_50 = 0
             idle_filtered_k15 = 0
 
-            for t in range(L):
-                rem = L - t
+            for t in range(length):
+                rem = length - t
                 if rem < MIN_MASKED_HORIZON:
                     continue
                 w = min(args.nonidle_window, rem)
@@ -444,7 +445,7 @@ def main() -> None:
                     "episode_id": ep_id,
                     "human_seg_ordinal": h_ord,
                     "raw_range": [a, b],
-                    "length": L,
+                    "length": length,
                     "reason": "zero_active_starts_k15",
                 })
                 totals["dropped_zero_active"] += 1
@@ -470,7 +471,7 @@ def main() -> None:
 
             h5_path = out_root / f"data/episode{seg_id}.hdf5"
             with h5py.File(h5_path, "w") as hf:
-                hf.create_dataset("frame_index", data=np.arange(L, dtype=np.int64))
+                hf.create_dataset("frame_index", data=np.arange(length, dtype=np.int64))
                 hf.create_dataset("raw_step_index", data=step_arr)
                 hf.create_dataset("valid_sample_start", data=valid_start_50)
                 hf.create_dataset("valid_sample_start_k15", data=valid_start_k15)
@@ -479,9 +480,9 @@ def main() -> None:
                 hf.create_dataset("meta/skew_ms", data=skew_arr)
                 hf.create_dataset("meta/cam_high_lag_ms", data=ch_lag_arr)
                 hf.create_dataset("meta/cam_wrist_lag_ms", data=cw_lag_arr)
-                ds_h = hf.create_dataset("observation/head_camera/rgb", shape=(L,), dtype=vlen_u8)
-                ds_w = hf.create_dataset("observation/wrist_camera/rgb", shape=(L,), dtype=vlen_u8)
-                for ti in range(L):
+                ds_h = hf.create_dataset("observation/head_camera/rgb", shape=(length,), dtype=vlen_u8)
+                ds_w = hf.create_dataset("observation/wrist_camera/rgb", shape=(length,), dtype=vlen_u8)
+                for ti in range(length):
                     ds_h[ti] = head_jpegs[ti]
                     ds_w[ti] = wrist_jpegs[ti]
 
@@ -497,7 +498,7 @@ def main() -> None:
                 "subsegment_index": sub_i,
                 "source_type": "human_intervention",
                 "domain": domain,
-                "length": L,
+                "length": length,
                 "raw_step_start": a,
                 "raw_step_end": b,
                 "split_reason": reason,
@@ -514,23 +515,27 @@ def main() -> None:
                 "action_semantics": "target_applied_sdk_clipped_0_1.6",
             }
 
-            for t in np.where(valid_start_50)[0]:
-                samples_50.append({
+            samples_50.extend(
+                {
                     "original_episode": orig_idx,
                     "segment_episode": seg_id,
                     "start_frame": int(t),
                     "action_end_exclusive": int(t) + HORIZON,
-                })
-            for t in np.where(valid_start_k15)[0]:
-                samples_k15.append({
+                }
+                for t in np.where(valid_start_50)[0]
+            )
+            samples_k15.extend(
+                {
                     "original_episode": orig_idx,
                     "segment_episode": seg_id,
                     "start_frame": int(t),
-                    "valid_horizon": min(HORIZON, L - int(t)),
-                })
+                    "valid_horizon": min(HORIZON, length - int(t)),
+                }
+                for t in np.where(valid_start_k15)[0]
+            )
 
             totals["exported_segments"] += 1
-            totals["exported_frames"] += L
+            totals["exported_frames"] += length
             totals["valid_starts_50"] += n_valid_50
             totals["valid_starts_k15"] += n_valid_k15
             totals["idle_filtered_50"] += idle_filtered_50
@@ -545,7 +550,7 @@ def main() -> None:
                 totals["segments_k15_only"] += 1
 
             # Capture start/end frames for review sheet
-            label = f"s{seg_id:02d} e{orig_idx:02d}H{h_ord} {domain[0].upper()} L={L} w50={n_valid_50}"
+            label = f"s{seg_id:02d} e{orig_idx:02d}H{h_ord} {domain[0].upper()} L={length} w50={n_valid_50}"
             if post_drop_reason:
                 label += " [WARN]"
             review_tiles.append((label, ch_frames[ch_idx_list[0]], ch_frames[ch_idx_list[-1]], cw_frames[cw_idx_list[0]], cw_frames[cw_idx_list[-1]]))
@@ -671,9 +676,9 @@ def main() -> None:
         sid = int(sid_str)
         h5_path = out_root / f"data/episode{sid}.hdf5"
         with h5py.File(h5_path, "r") as hf:
-            L = len(hf["frame_index"])
-            if L != ep_info["length"]:
-                val_errors.append(f"seg {sid}: length mismatch {L} != {ep_info['length']}")
+            length = len(hf["frame_index"])
+            if length != ep_info["length"]:
+                val_errors.append(f"seg {sid}: length mismatch {length} != {ep_info['length']}")
             st = hf["observation/state"][:]
             ac = hf["joint_action/vector"][:]
             if not np.isfinite(st).all() or not np.isfinite(ac).all():
@@ -687,7 +692,7 @@ def main() -> None:
             action_min = np.minimum(action_min, ac.min(axis=0))
             action_max = np.maximum(action_max, ac.max(axis=0))
             # Spot-check JPEG decode of first and last frame
-            for ti in (0, L - 1):
+            for ti in (0, length - 1):
                 for cam in ("head_camera", "wrist_camera"):
                     im = Image.open(io.BytesIO(bytes(hf[f"observation/{cam}/rgb"][ti])))
                     if im.size != (640, 480) or im.mode != "RGB":
@@ -736,7 +741,7 @@ def main() -> None:
         json.dumps({"per_episode": per_ep_audit, "dropped_short_subsegs": dropped_short_subsegs}, indent=2, ensure_ascii=False) + "\n"
     )
 
-    # Human-readable cleaning report
+    # Human-readable cleaning report with Chinese punctuation.
     report_md = f"""# Panthera DAgger Clean v1 清洗报告
 
 - **原始目录**：`{args.raw_root}`（49 条轨迹，{totals['raw_total_steps']} 步，73 个 `human` 段 / {totals['raw_human_steps']} 步）
@@ -772,7 +777,7 @@ def main() -> None:
 - `state min/max`: `{val_report['state_sdk_min']}` .. `{val_report['state_sdk_max']}`
 - `action min/max`: `{val_report['action_sdk_min']}` .. `{val_report['action_sdk_max']}`
 - `50步 delta (canon) q01/q99`: `{val_report['delta50_canon_q01']}` .. `{val_report['delta50_canon_q99']}`
-"""
+"""  # noqa: RUF001
     (out_root / "cleaning_report.md").write_text(report_md)
 
     if not passed:
