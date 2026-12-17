@@ -222,7 +222,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                 )
                 # Get head_dim from the current layer, not from the model
                 head_dim = self.paligemma.language_model.layers[layer_idx].self_attn.head_dim
-                num_heads = self.paligemma.language_model.config.num_attention_heads
+                num_heads = getattr(self.paligemma.language_model.config, "num_attention_heads", query_states.shape[1])
                 att_output = att_output.reshape(batch_size, -1, num_heads * head_dim)
 
                 # Process layer outputs
