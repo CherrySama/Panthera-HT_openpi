@@ -5,23 +5,82 @@ import os
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
+import datasets
+import datasets.features.features as _hf_features
 import jax
 import jax.numpy as jnp
+import numpy as np
+import torch
+
 try:
     import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 except ModuleNotFoundError:
     import lerobot.datasets.lerobot_dataset as lerobot_dataset
-import datasets.features.features as _hf_features
-_hf_features._FEATURE_TYPES.setdefault("List", _hf_features.Sequence)
-import numpy as np
-import torch
 
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
+_hf_features._FEATURE_TYPES.setdefault("List", _hf_features.Sequence)  # noqa: SLF001
+
 T_co = TypeVar("T_co", covariant=True)
+
+
+class ColumnCompatibleHfDataset(datasets.Dataset):
+    """Preserve eager column reads without decoding unrelated image columns."""
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self.select_columns([key])[:][key]
+        return super().__getitem__(key)
+
+
+class CompatibleLeRobotDataset(lerobot_dataset.LeRobotDataset):
+    """Keep the pinned LeRobot reader compatible with datasets Column objects."""
+
+    def load_hf_dataset(self):
+        source = super().load_hf_dataset()
+        result = ColumnCompatibleHfDataset(
+            source.data,
+            info=source.info,
+            split=source.split,
+            indices_table=source._indices,  # noqa: SLF001
+            fingerprint=source._fingerprint,  # noqa: SLF001
+        )
+        fmt = source.format
+        result.set_format(
+            type=fmt["type"],
+            columns=fmt["columns"],
+            output_all_columns=fmt["output_all_columns"],
+            **fmt["format_kwargs"],
+        )
+        return result
+
+    def _query_hf_dataset(self, query_indices: dict[str, list[int]]) -> dict:
+        return {
+            key: torch.stack(list(self.hf_dataset.select_columns([key])[indices][key]))
+            for key, indices in query_indices.items()
+            if key not in self.meta.video_keys
+        }
+
+    def _get_query_timestamps(self, current_ts, query_indices=None):
+        result = {}
+        for key in self.meta.video_keys:
+            if query_indices is not None and key in query_indices:
+                values = self.hf_dataset.select_columns(["timestamp"])[query_indices[key]]["timestamp"]
+                result[key] = torch.stack(list(values)).tolist()
+            else:
+                result[key] = [current_ts]
+        return result
+
+
+def _lerobot_dataset_cls():
+    """Use CompatibleLeRobotDataset for pinned lerobot.common.datasets, else native LeRobotDataset."""
+    base = lerobot_dataset.LeRobotDataset
+    if all(hasattr(base, attr) for attr in ("load_hf_dataset", "_query_hf_dataset", "_get_query_timestamps")):
+        return CompatibleLeRobotDataset
+    return base
 
 
 class Dataset(Protocol[T_co]):
@@ -180,7 +239,7 @@ def _build_single_lerobot_dataset(
     extra_transforms: Sequence[_transforms.DataTransformFn] = (),
 ) -> Dataset:
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset: Dataset = lerobot_dataset.LeRobotDataset(
+    dataset: Dataset = _lerobot_dataset_cls()(
         repo_id,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in action_sequence_keys
@@ -396,6 +455,7 @@ def create_torch_data_loader(
                 num_replicas=torch.distributed.get_world_size(),
                 rank=torch.distributed.get_rank(),
                 shuffle=shuffle,
+                seed=seed,
                 drop_last=True,
             )
             local_batch_size = batch_size // torch.distributed.get_world_size()
@@ -475,7 +535,9 @@ class TorchDataLoader:
         num_batches: int | None = None,
         num_workers: int = 0,
         seed: int = 0,
+        start_epoch: int = 0,
         framework: str = "jax",
+        pin_memory: bool = False,
     ):
         """Create a PyTorch data loader.
 
@@ -491,6 +553,7 @@ class TorchDataLoader:
             num_workers: The number of worker processes to use. If zero, the data loader will
                 execute in the main process.
             seed: The seed to use for shuffling the data.
+            start_epoch: First epoch to sample when resuming PyTorch training.
         """
         if jax.process_count() > 1:
             raise NotImplementedError("Data loading with multiple processes is not supported.")
@@ -512,6 +575,13 @@ class TorchDataLoader:
         if num_workers > 0:
             mp_context = multiprocessing.get_context("spawn")
 
+        self.start_epoch = start_epoch
+        self._seed = seed
+        self._shuffle_generator = None
+        if framework == "pytorch" and sampler is None and shuffle:
+            # Keep sample order independent of worker startup and persistent worker reuse.
+            self._shuffle_generator = torch.Generator()
+            sampler = torch.utils.data.RandomSampler(dataset, generator=self._shuffle_generator)
         generator = torch.Generator()
         generator.manual_seed(seed)
         self._data_loader = torch.utils.data.DataLoader(
@@ -534,7 +604,14 @@ class TorchDataLoader:
 
     def __iter__(self):
         num_items = 0
+        epoch = self.start_epoch
         while True:
+            if self._shuffle_generator is not None:
+                self._shuffle_generator.manual_seed(self._seed + epoch)
+            # The iterator is infinite: advance distributed shuffling on each pass.
+            sampler = self._data_loader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
             data_iter = iter(self._data_loader)
             while True:
                 if self._num_batches is not None and num_items >= self._num_batches:
@@ -549,6 +626,7 @@ class TorchDataLoader:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
                     yield jax.tree.map(torch.as_tensor, batch)
+            epoch += 1
 
 
 def _collate_fn(items):
@@ -619,6 +697,17 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def __len__(self) -> int:
+        """Number of local batches in one pass through the dataset."""
+        if not isinstance(self._data_loader, TorchDataLoader):
+            raise TypeError("Epoch length is unavailable for RLDS")
+        return len(self._data_loader.torch_loader)
+
+    def set_start_epoch(self, epoch: int) -> None:
+        if not isinstance(self._data_loader, TorchDataLoader):
+            raise TypeError("Epoch resume is unavailable for RLDS")
+        self._data_loader.start_epoch = epoch
 
     def __iter__(self):
         for batch in self._data_loader:

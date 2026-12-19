@@ -40,6 +40,7 @@ import torch.nn.parallel
 import tqdm
 import wandb
 
+import openpi.models.model as _model
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
@@ -146,13 +147,21 @@ def get_model_parameters(model):
     )
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
+def checkpoint_due(global_step, config, elapsed_seconds=0.0):
+    if global_step == config.num_train_steps:
+        return True
+    if config.save_interval_seconds is not None:
+        return global_step > 0 and elapsed_seconds >= config.save_interval_seconds
+    return global_step > 0 and global_step % config.save_interval == 0
+
+
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, force=False):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
 
     # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
+    if force or checkpoint_due(global_step, config):
         # Create temporary directory for atomic checkpoint saving
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
@@ -307,6 +316,8 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
+    if int(os.environ.get("WORLD_SIZE", "1")) >= 8:
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128,expandable_segments:True")
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
@@ -350,6 +361,8 @@ def train_loop(config: _config.TrainConfig):
     # Calculate effective batch size per GPU for DDP
     # For N GPUs, each GPU should get batch_size/N samples, so total across all GPUs is batch_size
     world_size = torch.distributed.get_world_size() if use_ddp else 1
+    if config.batch_size < world_size or config.batch_size % world_size:
+        raise ValueError("batch_size must be positive and divisible by world_size")
     effective_batch_size = config.batch_size // world_size
     logging.info(
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
@@ -394,6 +407,7 @@ def train_loop(config: _config.TrainConfig):
         # Convert dataclass to Pi0Config if needed
         model_cfg = openpi.models.pi0_config.Pi0Config(
             dtype=config.pytorch_training_precision,
+            image_keys=getattr(config.model, "image_keys", _model.IMAGE_KEYS),
             action_dim=config.model.action_dim,
             action_horizon=config.model.action_horizon,
             max_token_len=config.model.max_token_len,
@@ -402,9 +416,7 @@ def train_loop(config: _config.TrainConfig):
             pi05=getattr(config.model, "pi05", False),
         )
     else:
-        model_cfg = config.model
-        # Update dtype to match pytorch_training_precision
-        object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
+        model_cfg = dataclasses.replace(config.model, dtype=config.pytorch_training_precision)
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
 
@@ -425,8 +437,6 @@ def train_loop(config: _config.TrainConfig):
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        # Set memory allocation configuration
-        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
     if use_ddp:
@@ -439,7 +449,7 @@ def train_loop(config: _config.TrainConfig):
         )
 
     # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
+    if config.pytorch_weight_path is not None and not resuming:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
@@ -455,8 +465,12 @@ def train_loop(config: _config.TrainConfig):
     end_lr = config.lr_schedule.decay_lr
 
     # Create optimizer with config parameters
+    trainable_parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    if not trainable_parameters:
+        raise ValueError("No trainable parameters")
+    logging.info("Trainable parameters: %s", f"{sum(p.numel() for p in trainable_parameters):,}")
     optim = torch.optim.AdamW(
-        model.parameters(),
+        trainable_parameters,
         lr=peak_lr,
         betas=(config.optimizer.b1, config.optimizer.b2),
         eps=config.optimizer.eps,
@@ -467,6 +481,7 @@ def train_loop(config: _config.TrainConfig):
     global_step = 0
     if resuming:
         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+        loader.set_start_epoch(global_step // len(loader))
         logging.info(f"Resumed training from step {global_step}")
 
     def lr_schedule(step: int):
@@ -481,6 +496,9 @@ def train_loop(config: _config.TrainConfig):
 
     model.train()
     start_time = time.time()
+    last_checkpoint_time = time.monotonic()
+    # Rank zero decides the wall-clock trigger; all ranks stay in lockstep.
+    checkpoint_signal = torch.zeros(1, dtype=torch.int32, device=device) if config.save_interval_seconds else None
     infos = []  # Collect stats over log interval
     if is_main:
         logging.info(
@@ -498,6 +516,8 @@ def train_loop(config: _config.TrainConfig):
         )
         logging.info("EMA is not supported for PyTorch training")
         logging.info(f"Training precision: {model_cfg.dtype}")
+        if config.save_interval_seconds is not None:
+            logging.info(f"Checkpoint schedule: every {config.save_interval_seconds:g} seconds plus final step")
 
     # Training loop - iterate until we reach num_train_steps
     pbar = (
@@ -507,10 +527,6 @@ def train_loop(config: _config.TrainConfig):
     )
 
     while global_step < config.num_train_steps:
-        # Set epoch for distributed training
-        if use_ddp and hasattr(loader, "set_epoch"):
-            loader.set_epoch(global_step // len(loader))
-
         for observation, actions in loader:
             # Check if we've reached the target number of steps
             if global_step >= config.num_train_steps:
@@ -537,23 +553,25 @@ def train_loop(config: _config.TrainConfig):
 
             # Backward pass
             loss.backward()
+            loss_for_log = loss.detach()
+            if use_ddp:
+                dist.all_reduce(loss_for_log, op=dist.ReduceOp.SUM)
+                loss_for_log /= world_size
+            if not torch.isfinite(loss_for_log):
+                raise FloatingPointError(f"Nonfinite loss at optimizer step {global_step}")
 
             # Log memory usage after backward pass
             if global_step < 5 and is_main and torch.cuda.is_available():
                 log_memory_usage(device, global_step, "after_backward")
 
             # Gradient clipping
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                trainable_parameters, max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=True
+            )
 
             # Optimizer step
             optim.step()
             optim.zero_grad(set_to_none=True)
-
-            # Clear gradients more aggressively
-            for param in model.parameters():
-                if param.grad is not None:
-                    param.grad.detach_()
-                    param.grad = None
 
             # Collect stats
             if is_main:
@@ -602,7 +620,19 @@ def train_loop(config: _config.TrainConfig):
 
             global_step += 1
             # Save checkpoint using the new mechanism
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            if config.save_interval_seconds is None:
+                save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            else:
+                checkpoint_signal.fill_(
+                    int(is_main and checkpoint_due(global_step, config, time.monotonic() - last_checkpoint_time))
+                )
+                if use_ddp:
+                    dist.broadcast(checkpoint_signal, src=0)
+                if checkpoint_signal.item():
+                    save_checkpoint(model, optim, global_step, config, is_main, data_config, force=True)
+                    if use_ddp:
+                        dist.barrier()
+                    last_checkpoint_time = time.monotonic()
 
             # Update progress bar
             if pbar is not None:

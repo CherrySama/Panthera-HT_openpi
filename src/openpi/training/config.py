@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import math
 import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
@@ -637,6 +638,9 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # PyTorch only: when set, use elapsed seconds instead of step intervals.
+    # The final training step is always saved.
+    save_interval_seconds: float | None = None
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -677,6 +681,10 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.save_interval_seconds is not None and (
+            not math.isfinite(self.save_interval_seconds) or self.save_interval_seconds <= 0
+        ):
+            raise ValueError("save_interval_seconds must be finite and positive")
 
 
 # Use `get_config` if you need to get a config by name in your code.
