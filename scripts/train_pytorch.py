@@ -31,6 +31,7 @@ import platform
 import shutil
 import time
 
+import flax.nnx as nnx
 import jax
 import numpy as np
 import safetensors.torch
@@ -42,6 +43,7 @@ import wandb
 
 import openpi.models.model as _model
 import openpi.models.pi0_config
+import openpi.models_pytorch.lora as _lora
 import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
@@ -173,7 +175,13 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
 
         # Save model state using safetensors (handle shared tensors)
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+        lora_metadata = None
+        if getattr(config.model, "pytorch_lora_rank", 0):
+            lora_metadata = {
+                "pytorch_lora_rank": str(config.model.pytorch_lora_rank),
+                "pytorch_lora_alpha": str(config.model.pytorch_lora_alpha),
+            }
+        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors", metadata=lora_metadata)
 
         # Save optimizer state using PyTorch format
         torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
@@ -315,9 +323,15 @@ def log_memory_usage(device, step, phase="unknown"):
     )
 
 
+def validate_training_config(config: _config.TrainConfig) -> None:
+    if config.freeze_filter is not nnx.Nothing and not isinstance(config.freeze_filter, nnx.Nothing):
+        raise ValueError("PyTorch does not support JAX freeze_filter. Use nnx.Nothing() and PyTorch LoRA settings.")
+
+
 def train_loop(config: _config.TrainConfig):
     if int(os.environ.get("WORLD_SIZE", "1")) >= 8:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128,expandable_segments:True")
+    validate_training_config(config)
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
@@ -453,8 +467,8 @@ def train_loop(config: _config.TrainConfig):
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
+        _lora.load_training_weights(
+            model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model, model_path
         )
         logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
 

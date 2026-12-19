@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from safetensors import safe_open
 import torch
 
 from openpi.training.config import get_config
@@ -76,3 +77,49 @@ def test_preprocess_two_camera_observation():
     model = m.openpi.models_pytorch.pi0_pytorch.PI0Pytorch
     images, masks, *_ = model._preprocess_observation(SimpleNamespace(config=cfg), observation, train=False)  # noqa: SLF001
     assert len(images) == len(masks) == 2
+
+
+@pytest.mark.parametrize("name", ["pi05_panthera_single_lora", "pi05_robotwin_fruit_v2_ae_full_freeze_siglip"])
+def test_reject_jax_lora_and_freeze_filter(name):
+    config = get_config(name)
+    with pytest.raises(ValueError, match="pytorch_lora_rank and pytorch_lora_alpha"):
+        m.openpi.models_pytorch.pi0_pytorch.validate_lora_config(config.model)
+    with pytest.raises(ValueError, match="freeze_filter"):
+        m.validate_training_config(config)
+
+
+def test_pytorch_lora_config():
+    cfg = get_config("pi05_libero")
+    assert not cfg.model.pytorch_lora_train_heads
+    model = dataclasses.replace(cfg.model, pytorch_lora_rank=16)
+    m.openpi.models_pytorch.pi0_pytorch.validate_lora_config(model)
+    m.validate_training_config(dataclasses.replace(cfg, model=model))
+    with pytest.raises(ValueError, match="pytorch_lora_rank"):
+        m.openpi.models_pytorch.pi0_pytorch.validate_lora_config(
+            dataclasses.replace(cfg.model, action_expert_variant="gemma_300m_lora")
+        )
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_lora_checkpoint_header(tmp_path, rank):
+    cfg = get_config("pi05_libero")
+    cfg = dataclasses.replace(
+        cfg,
+        model=dataclasses.replace(cfg.model, pytorch_lora_rank=rank, pytorch_lora_alpha=6.0),
+        checkpoint_base_dir=str(tmp_path),
+        exp_name="header",
+        wandb_enabled=False,
+    )
+    model = torch.nn.Linear(2, 1)
+    m.save_checkpoint(
+        model,
+        torch.optim.AdamW(model.parameters()),
+        7,
+        cfg,
+        is_main=True,
+        data_config=SimpleNamespace(norm_stats=None),
+        force=True,
+    )
+    with safe_open(cfg.checkpoint_dir / "7/model.safetensors", framework="pt") as handle:
+        expected = {"pytorch_lora_rank": "2", "pytorch_lora_alpha": "6.0"} if rank else {}
+        assert (handle.metadata() or {}) == expected

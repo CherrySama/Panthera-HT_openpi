@@ -60,12 +60,10 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.to_bfloat16_for_selected_params(precision)
 
     def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float32"] = "bfloat16"):
-        if precision == "bfloat16":
-            self.to(dtype=torch.bfloat16)
-        elif precision == "float32":
+        if precision == "float32":
             self.to(dtype=torch.float32)
             return
-        else:
+        if precision != "bfloat16":
             raise ValueError(f"Invalid precision: {precision}")
 
         params_to_keep_float32 = [
@@ -75,11 +73,19 @@ class PaliGemmaWithExpertModel(nn.Module):
             "input_layernorm",
             "post_attention_layernorm",
             "model.norm",
+            "lora_A",
+            "lora_B",
         ]
 
-        for name, param in self.named_parameters():
-            if any(selector in name for selector in params_to_keep_float32):
-                param.data = param.data.to(dtype=torch.float32)
+        # Save FP32 storage before Module.to rounds parameter values, including loaded adapters.
+        preserved = {
+            name: param.detach().float()
+            for name, param in self.named_parameters()
+            if any(selector in name for selector in params_to_keep_float32)
+        }
+        self.to(dtype=torch.bfloat16)
+        for name, value in preserved.items():
+            self.get_parameter(name).data = value
 
     def embed_image(self, image: torch.Tensor):
         return self.paligemma.model.get_image_features(image)

@@ -35,7 +35,14 @@ class Pi0Config(_model.BaseModelConfig):
 
     pytorch_compile_mode: str | None = "max-autotune"
 
+    # PyTorch-only LoRA; zero keeps the existing full-finetuning behavior.
+    pytorch_lora_rank: int = 0
+    pytorch_lora_alpha: float = 32.0
+    pytorch_lora_train_heads: bool = False
+
     def __post_init__(self):
+        if self.pytorch_lora_rank < 0:
+            raise ValueError("pytorch_lora_rank must be nonnegative")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -57,7 +64,9 @@ class Pi0Config(_model.BaseModelConfig):
 
     @override
     def create(self, rng: at.KeyArrayLike) -> "Pi0":
-        from openpi.models.pi0 import Pi0
+        if self.pytorch_lora_rank:
+            raise ValueError("pytorch_lora_rank requires scripts/train_pytorch.py; it is not a JAX LoRA config")
+        from openpi.models.pi0 import Pi0  # noqa: PLC0415 - avoid circular import
 
         return Pi0(self, rngs=nnx.Rngs(rng))
 

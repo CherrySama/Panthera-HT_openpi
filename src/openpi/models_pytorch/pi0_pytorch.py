@@ -8,6 +8,7 @@ import torch.nn.functional as F  # noqa: N812
 
 import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
+import openpi.models_pytorch.lora as _lora
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 
@@ -81,8 +82,19 @@ def make_att_2d_masks(pad_masks, att_masks):
     return att_2d_masks & pad_2d_masks
 
 
+def validate_lora_config(config) -> None:
+    if config.pytorch_lora_rank == 0 and (
+        "lora" in config.paligemma_variant or "lora" in config.action_expert_variant
+    ):
+        raise ValueError(
+            "JAX LoRA variants would run as full fine-tuning in PyTorch. Use ordinary variants "
+            "and set pytorch_lora_rank and pytorch_lora_alpha."
+        )
+
+
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
+        validate_lora_config(config)
         super().__init__()
         self.config = config
         self.pi05 = config.pi05
@@ -117,12 +129,19 @@ class PI0Pytorch(nn.Module):
 
         msg = "transformers_replace is not installed correctly. Please install it with `uv pip install transformers==4.53.2` and `cp -r ./src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/`."
         try:
-            from transformers.models.siglip import check
+            from transformers.models.siglip import check  # noqa: PLC0415 - optional patch probe
 
             if not check.check_whether_transformers_replace_is_installed_correctly():
                 raise ValueError(msg)
         except ImportError:
             raise ValueError(msg) from None
+
+        self.lora_modules = []
+        if config.pytorch_lora_rank:
+            self.lora_modules = _lora.configure_lora(
+                self, config.pytorch_lora_rank, config.pytorch_lora_alpha, train_heads=config.pytorch_lora_train_heads
+            )
+            logging.info("Enabled PyTorch LoRA on %d language/action-expert projections", len(self.lora_modules))
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
