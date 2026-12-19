@@ -407,6 +407,7 @@ def create_data_loader(
         seed=config.seed,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
+        pin_memory=bool(getattr(config, "pytorch_fast_ddp", False)) and framework == "pytorch",
     )
 
 
@@ -423,6 +424,7 @@ def create_torch_data_loader(
     num_workers: int = 0,
     seed: int = 0,
     framework: str = "jax",
+    pin_memory: bool = False,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -475,6 +477,7 @@ def create_torch_data_loader(
         num_workers=num_workers,
         seed=seed,
         framework=framework,
+        pin_memory=pin_memory,
     )
 
     return DataLoaderImpl(data_config, data_loader)
@@ -592,10 +595,11 @@ class TorchDataLoader:
             num_workers=num_workers,
             multiprocessing_context=mp_context,
             persistent_workers=num_workers > 0,
-            collate_fn=_collate_fn,
+            collate_fn=_torch_collate_fn if framework == "pytorch" else _collate_fn,
             worker_init_fn=_worker_init_fn,
             drop_last=True,
             generator=generator,
+            pin_memory=pin_memory,
         )
 
     @property
@@ -625,7 +629,7 @@ class TorchDataLoader:
                 if self._sharding is not None:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
-                    yield jax.tree.map(torch.as_tensor, batch)
+                    yield batch
             epoch += 1
 
 
@@ -634,6 +638,11 @@ def _collate_fn(items):
     # Make sure to convert to numpy arrays before stacking since some of the incoming elements
     # may be JAX arrays.
     return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
+
+
+def _torch_collate_fn(items):
+    """Return tensors before the DataLoader pinning stage, which skips NumPy arrays."""
+    return jax.tree.map(torch.from_numpy, _collate_fn(items))
 
 
 def _worker_init_fn(worker_id: int) -> None:

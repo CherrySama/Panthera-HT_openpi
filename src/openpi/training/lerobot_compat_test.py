@@ -4,6 +4,8 @@
 from types import SimpleNamespace
 
 import datasets
+import jax
+import numpy as np
 import torch
 
 from openpi.training import data_loader
@@ -49,6 +51,20 @@ def test_lerobot_dataset_selection(monkeypatch):
 
     monkeypatch.setattr(data_loader.lerobot_dataset, "LeRobotDataset", NativeDataset)
     assert data_loader._lerobot_dataset_cls() is NativeDataset
+
+
+def test_pytorch_collates_tensors_before_pinning():
+    items = [{"image": {"left": np.ones((2, 3), dtype=np.uint8)}, "mask": np.True_}] * 2
+    loader = data_loader.TorchDataLoader(items, local_batch_size=2, framework="pytorch", pin_memory=True)
+    assert loader.torch_loader.pin_memory
+    batch = next(iter(loader.torch_loader))
+    assert all(isinstance(leaf, torch.Tensor) for leaf in jax.tree.leaves(batch))
+    assert batch["image"]["left"].shape == (2, 2, 3)
+    assert batch["mask"].dtype == torch.bool
+
+    jax_loader = data_loader.TorchDataLoader(items, local_batch_size=2, framework="jax")
+    arrays = next(iter(jax_loader.torch_loader))
+    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(arrays))
 
 
 def test_resume_epoch_matches_continuous_shuffle():

@@ -52,6 +52,7 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
+    pytorch_image_augmentation: bool = True
 
     # PyTorch-only LoRA; zero keeps the existing full-finetuning behavior.
     pytorch_lora_rank: int = 0
