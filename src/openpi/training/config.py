@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import math
 import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
@@ -607,6 +608,13 @@ class TrainConfig:
 
     # Precision for PyTorch training.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
+    # Gradient checkpointing mode for PyTorch training ("default" keeps legacy nested GC;
+    # "single_layer" removes redundant outer wrapper; "half_layers" checkpoints even layers only;
+    # "off" disables gradient checkpointing completely).
+    pytorch_gc_mode: Literal["default", "single_layer", "half_layers", "off"] = "default"
+    # Opt-in hardware-level PyTorch DDP/loader optimizations (cudnn benchmark, TF32, static_graph,
+    # pin_memory, non_blocking H2D, fused AdamW). Default False preserves all existing configs.
+    pytorch_fast_ddp: bool = False
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
@@ -625,8 +633,10 @@ class TrainConfig:
 
     # Random seed that will be used by random generators during training.
     seed: int = 42
-    # Global batch size.
+    # Global microbatch size across all devices.
     batch_size: int = 32
+    # PyTorch only: microbatches per optimizer update; effective batch = batch_size * this value.
+    gradient_accumulation_steps: int = 1
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
@@ -637,6 +647,9 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # PyTorch only: when set, use elapsed seconds instead of step intervals.
+    # The final training step is always saved.
+    save_interval_seconds: float | None = None
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -675,8 +688,20 @@ class TrainConfig:
         return nnx.All(nnx.Param, nnx.Not(self.freeze_filter))
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.gradient_accumulation_steps, bool)
+            or not isinstance(self.gradient_accumulation_steps, int)
+            or self.gradient_accumulation_steps < 1
+        ):
+            raise ValueError("gradient_accumulation_steps must be a positive integer")
+        if self.pytorch_gc_mode not in ("default", "single_layer", "half_layers", "off"):
+            raise ValueError(f"Unsupported pytorch_gc_mode: {self.pytorch_gc_mode}")
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.save_interval_seconds is not None and (
+            not math.isfinite(self.save_interval_seconds) or self.save_interval_seconds <= 0
+        ):
+            raise ValueError("save_interval_seconds must be finite and positive")
 
 
 # Use `get_config` if you need to get a config by name in your code.

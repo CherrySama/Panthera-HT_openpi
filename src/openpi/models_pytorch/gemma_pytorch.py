@@ -60,12 +60,10 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.to_bfloat16_for_selected_params(precision)
 
     def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float32"] = "bfloat16"):
-        if precision == "bfloat16":
-            self.to(dtype=torch.bfloat16)
-        elif precision == "float32":
+        if precision == "float32":
             self.to(dtype=torch.float32)
             return
-        else:
+        if precision != "bfloat16":
             raise ValueError(f"Invalid precision: {precision}")
 
         params_to_keep_float32 = [
@@ -75,11 +73,19 @@ class PaliGemmaWithExpertModel(nn.Module):
             "input_layernorm",
             "post_attention_layernorm",
             "model.norm",
+            "lora_A",
+            "lora_B",
         ]
 
-        for name, param in self.named_parameters():
-            if any(selector in name for selector in params_to_keep_float32):
-                param.data = param.data.to(dtype=torch.float32)
+        # Save FP32 storage before Module.to rounds parameter values, including loaded adapters.
+        preserved = {
+            name: param.detach().float()
+            for name, param in self.named_parameters()
+            if any(selector in name for selector in params_to_keep_float32)
+        }
+        self.to(dtype=torch.bfloat16)
+        for name, value in preserved.items():
+            self.get_parameter(name).data = value
 
     def embed_image(self, image: torch.Tensor):
         return self.paligemma.model.get_image_features(image)
@@ -93,7 +99,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         position_ids: torch.LongTensor | None = None,
         past_key_values: list[torch.FloatTensor] | None = None,
         inputs_embeds: list[torch.FloatTensor] | None = None,
-        use_cache: bool | None = None,
+        use_cache: bool | None = None,  # noqa: FBT001 - preserve forward signature
         adarms_cond: list[torch.Tensor] | None = None,
     ):
         if adarms_cond is None:
@@ -127,14 +133,23 @@ class PaliGemmaWithExpertModel(nn.Module):
             num_layers = self.paligemma.config.text_config.num_hidden_layers
 
             # Check if gradient checkpointing is enabled for any of the models
-            use_gradient_checkpointing = (
-                hasattr(self.gemma_expert.model, "gradient_checkpointing")
-                and self.gemma_expert.model.gradient_checkpointing
-                and self.training
-            ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
+            gc_explicitly_disabled = bool(getattr(self, "gradient_checkpointing_disabled", False))
+            use_gradient_checkpointing = not gc_explicitly_disabled and (
+                (
+                    hasattr(self.gemma_expert.model, "gradient_checkpointing")
+                    and self.gemma_expert.model.gradient_checkpointing
+                    and self.training
+                )
+                or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
+            )
 
-            # Force enable gradient checkpointing if we're in training mode and the model supports it
-            if self.training and hasattr(self.gemma_expert.model, "gradient_checkpointing"):
+            # Force enable gradient checkpointing if we're in training mode and the model supports it,
+            # unless gradient checkpointing was explicitly disabled (e.g. pytorch_gc_mode="off").
+            if (
+                not gc_explicitly_disabled
+                and self.training
+                and hasattr(self.gemma_expert.model, "gradient_checkpointing")
+            ):
                 if not self.gemma_expert.model.gradient_checkpointing:
                     print("Forcing gradient checkpointing to be enabled for Gemma expert model")
                     self.gemma_expert.model.gradient_checkpointing = True
@@ -237,8 +252,9 @@ class PaliGemmaWithExpertModel(nn.Module):
                 return outputs_embeds
 
             # Process all layers with gradient checkpointing if enabled
+            gc_stride = max(1, int(getattr(self, "gradient_checkpointing_stride", 1)))
             for layer_idx in range(num_layers):
-                if use_gradient_checkpointing:
+                if use_gradient_checkpointing and (layer_idx % gc_stride == 0):
                     inputs_embeds = torch.utils.checkpoint.checkpoint(
                         compute_layer_complete,
                         layer_idx,
